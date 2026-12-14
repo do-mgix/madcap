@@ -9,6 +9,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -56,9 +57,73 @@ type ParallelItem struct {
 	DeletedAt   time.Time
 }
 
+// RemoteCap represents a Cap folder found under madcap/ in Google Drive.
+type RemoteCap struct {
+	ID       string
+	FolderID string
+}
+
+// RemoteFile represents a live file stored inside madcap/<id>/live/ in Google Drive.
+type RemoteFile struct {
+	FileID  string
+	RelPath string
+	Size    int64
+	Hash    string
+	Mtime   int64
+}
+
+// TransferProgressFunc receives cumulative bytes transferred and total size during upload/download.
+type TransferProgressFunc func(bytesDone, bytesTotal int64)
+
+type progressCtxKey struct{}
+
+// WithTransferProgress attaches a live byte-progress callback to ctx for UploadFile/DownloadFile.
+func WithTransferProgress(ctx context.Context, fn TransferProgressFunc) context.Context {
+	if fn == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, progressCtxKey{}, fn)
+}
+
+func progressFromContext(ctx context.Context) TransferProgressFunc {
+	if ctx == nil {
+		return nil
+	}
+	fn, _ := ctx.Value(progressCtxKey{}).(TransferProgressFunc)
+	return fn
+}
+
+type progressReader struct {
+	r          io.Reader
+	total      int64
+	read       int64
+	fn         TransferProgressFunc
+	lastReport time.Time
+}
+
+func (p *progressReader) Read(buf []byte) (int, error) {
+	n, err := p.r.Read(buf)
+	if n > 0 {
+		p.read += int64(n)
+		if p.fn != nil {
+			now := time.Now()
+			if now.Sub(p.lastReport) >= 100*time.Millisecond || err == io.EOF || (p.total > 0 && p.read >= p.total) {
+				p.lastReport = now
+				p.fn(p.read, p.total)
+			}
+		}
+	} else if err == io.EOF && p.fn != nil {
+		p.fn(p.read, p.total)
+	}
+	return n, err
+}
+
 // Storage defines the Drive operations needed by watcher and CLI commands (enables mocking in tests).
 type Storage interface {
 	EnsureCapFolders(ctx context.Context, capID string) (CapFolders, error)
+	FindCapFolders(ctx context.Context, capID string) (*CapFolders, error)
+	ListRemoteCaps(ctx context.Context) ([]RemoteCap, error)
+	ListLiveFiles(ctx context.Context, liveFolderID string) ([]RemoteFile, error)
 	TrashCapFolder(ctx context.Context, capID, capFolderID string) (bool, error)
 	UploadFile(ctx context.Context, capID, liveFolderID, existingFileID, relPath, localPath, blake3Hash string) (string, error)
 	DownloadFile(ctx context.Context, fileID, destPath string) error
@@ -101,6 +166,159 @@ func (c *Client) EnsureCapFolders(ctx context.Context, capID string) (CapFolders
 		LiveID:     liveID,
 		ParallelID: parallelID,
 	}, nil
+}
+
+// FindCapFolders locates madcap/<capID>/live (and optional parallel/) without creating folders.
+// Returns (nil, nil) if the remote Cap or its live/ folder does not exist.
+func (c *Client) FindCapFolders(ctx context.Context, capID string) (*CapFolders, error) {
+	rootID, err := c.findFolder(ctx, rootFolderName, "root")
+	if err != nil {
+		return nil, fmt.Errorf("locate drive root folder %q: %w", rootFolderName, err)
+	}
+	if rootID == "" {
+		return nil, nil
+	}
+	capFolderID, err := c.findFolder(ctx, capID, rootID)
+	if err != nil {
+		return nil, fmt.Errorf("locate drive cap folder %q: %w", capID, err)
+	}
+	if capFolderID == "" {
+		return nil, nil
+	}
+	liveID, err := c.findFolder(ctx, liveFolderName, capFolderID)
+	if err != nil {
+		return nil, fmt.Errorf("locate drive live folder for %q: %w", capID, err)
+	}
+	if liveID == "" {
+		return nil, nil
+	}
+	parallelID, err := c.findFolder(ctx, parFolderName, capFolderID)
+	if err != nil {
+		return nil, fmt.Errorf("locate drive parallel folder for %q: %w", capID, err)
+	}
+	return &CapFolders{
+		RootID:     rootID,
+		CapID:      capFolderID,
+		LiveID:     liveID,
+		ParallelID: parallelID,
+	}, nil
+}
+
+// ListRemoteCaps lists all non-trashed Cap subfolders directly under madcap/ in Google Drive.
+func (c *Client) ListRemoteCaps(ctx context.Context) ([]RemoteCap, error) {
+	rootID, err := c.findFolder(ctx, rootFolderName, "root")
+	if err != nil {
+		return nil, fmt.Errorf("locate drive root folder %q: %w", rootFolderName, err)
+	}
+	if rootID == "" {
+		return nil, nil
+	}
+
+	q := fmt.Sprintf(
+		"mimeType = '%s' and '%s' in parents and trashed = false",
+		folderMimeType,
+		escapeDriveQuery(rootID),
+	)
+	var caps []RemoteCap
+	pageToken := ""
+	for {
+		call := c.svc.Files.List().
+			Context(ctx).
+			Q(q).
+			Fields("nextPageToken, files(id, name)").
+			PageSize(200)
+		if pageToken != "" {
+			call = call.PageToken(pageToken)
+		}
+		res, err := call.Do()
+		if err != nil {
+			return nil, fmt.Errorf("list remote caps: %w", err)
+		}
+		for _, f := range res.Files {
+			if strings.TrimSpace(f.Name) == "" {
+				continue
+			}
+			caps = append(caps, RemoteCap{
+				ID:       f.Name,
+				FolderID: f.Id,
+			})
+		}
+		if res.NextPageToken == "" {
+			break
+		}
+		pageToken = res.NextPageToken
+	}
+	sort.Slice(caps, func(i, j int) bool {
+		return caps[i].ID < caps[j].ID
+	})
+	return caps, nil
+}
+
+// ListLiveFiles recursively lists all files inside madcap/<capID>/live/.
+func (c *Client) ListLiveFiles(ctx context.Context, liveFolderID string) ([]RemoteFile, error) {
+	type dirItem struct {
+		folderID  string
+		relPrefix string
+	}
+	queue := []dirItem{{folderID: liveFolderID, relPrefix: ""}}
+	var result []RemoteFile
+
+	for len(queue) > 0 {
+		curr := queue[0]
+		queue = queue[1:]
+
+		q := fmt.Sprintf("'%s' in parents and trashed = false", escapeDriveQuery(curr.folderID))
+		pageToken := ""
+		for {
+			call := c.svc.Files.List().
+				Context(ctx).
+				Q(q).
+				Fields("nextPageToken, files(id, name, mimeType, size, modifiedTime, appProperties)").
+				PageSize(200)
+			if pageToken != "" {
+				call = call.PageToken(pageToken)
+			}
+			res, err := call.Do()
+			if err != nil {
+				return nil, fmt.Errorf("list live folder %s: %w", curr.folderID, err)
+			}
+			for _, f := range res.Files {
+				if f.Name == "" || f.Name == "." || f.Name == ".." {
+					continue
+				}
+				relPath := f.Name
+				if curr.relPrefix != "" {
+					relPath = path.Join(curr.relPrefix, f.Name)
+				}
+				if f.MimeType == folderMimeType {
+					queue = append(queue, dirItem{folderID: f.Id, relPrefix: relPath})
+					continue
+				}
+				var mtime int64
+				if f.ModifiedTime != "" {
+					if t, err := time.Parse(time.RFC3339, f.ModifiedTime); err == nil {
+						mtime = t.UnixNano()
+					}
+				}
+				result = append(result, RemoteFile{
+					FileID:  f.Id,
+					RelPath: relPath,
+					Size:    f.Size,
+					Hash:    strings.TrimSpace(f.AppProperties[propHash]),
+					Mtime:   mtime,
+				})
+			}
+			if res.NextPageToken == "" {
+				break
+			}
+			pageToken = res.NextPageToken
+		}
+	}
+
+	sort.Slice(result, func(i, j int) bool {
+		return result[i].RelPath < result[j].RelPath
+	})
+	return result, nil
 }
 
 // TrashCapFolder moves madcap/<capID> in Google Drive to Drive's Trash.
@@ -251,6 +469,18 @@ func (c *Client) UploadFile(
 		propHash:    blake3Hash,
 	}
 
+	progressFn := progressFromContext(ctx)
+	wrapMedia := func(f *os.File) io.Reader {
+		if progressFn == nil {
+			return f
+		}
+		var total int64
+		if st, err := f.Stat(); err == nil {
+			total = st.Size()
+		}
+		return &progressReader{r: f, total: total, fn: progressFn}
+	}
+
 	if existingFileID != "" {
 		f, err := os.Open(localPath)
 		if err != nil {
@@ -259,7 +489,7 @@ func (c *Client) UploadFile(
 		updated, err := c.svc.Files.Update(existingFileID, &gdrive.File{
 			Name:          fileName,
 			AppProperties: props,
-		}).Context(ctx).Media(f, googleapi.ChunkSize(uploadChunkSize)).Fields("id").Do()
+		}).Context(ctx).Media(wrapMedia(f), googleapi.ChunkSize(uploadChunkSize)).Fields("id").Do()
 		_ = f.Close()
 		if err == nil {
 			return updated.Id, nil
@@ -286,7 +516,7 @@ func (c *Client) UploadFile(
 		updated, err := c.svc.Files.Update(existingInFolder, &gdrive.File{
 			Name:          fileName,
 			AppProperties: props,
-		}).Context(ctx).Media(f, googleapi.ChunkSize(uploadChunkSize)).Fields("id").Do()
+		}).Context(ctx).Media(wrapMedia(f), googleapi.ChunkSize(uploadChunkSize)).Fields("id").Do()
 		if err != nil {
 			return "", fmt.Errorf("update matched drive file %s: %w", relSlash, err)
 		}
@@ -303,7 +533,7 @@ func (c *Client) UploadFile(
 		Name:          fileName,
 		Parents:       []string{parentID},
 		AppProperties: props,
-	}).Context(ctx).Media(f, googleapi.ChunkSize(uploadChunkSize)).Fields("id").Do()
+	}).Context(ctx).Media(wrapMedia(f), googleapi.ChunkSize(uploadChunkSize)).Fields("id").Do()
 	if err != nil {
 		return "", fmt.Errorf("create drive file %s: %w", relSlash, err)
 	}
@@ -352,8 +582,13 @@ func (c *Client) DownloadFile(ctx context.Context, fileID, destPath string) erro
 	tmpPath := tmp.Name()
 	cleanup := func() { _ = os.Remove(tmpPath) }
 
+	var reader io.Reader = resp.Body
+	if progressFn := progressFromContext(ctx); progressFn != nil {
+		reader = &progressReader{r: resp.Body, total: resp.ContentLength, fn: progressFn}
+	}
+
 	buf := make([]byte, downloadChunkSize)
-	if _, err := io.CopyBuffer(tmp, resp.Body, buf); err != nil {
+	if _, err := io.CopyBuffer(tmp, reader, buf); err != nil {
 		_ = tmp.Close()
 		cleanup()
 		return fmt.Errorf("write downloaded content: %w", err)

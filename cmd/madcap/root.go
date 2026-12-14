@@ -98,7 +98,7 @@ func resolveCapByFlagOrCWD(capID string) (capRoot string, capCfg config.CapConfi
 	return root, cfg, err
 }
 
-func ensureCapDriveFolders(ctx context.Context, client *drive.Client, capRoot string, cfg *config.CapConfig) error {
+func ensureCapDriveFolders(ctx context.Context, client drive.Storage, capRoot string, cfg *config.CapConfig) error {
 	if cfg.DriveLiveFolderID != "" && cfg.DriveParallelFolderID != "" {
 		return nil
 	}

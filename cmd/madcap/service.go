@@ -18,6 +18,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"madcap/internal/config"
+	"madcap/internal/ipc"
 	"madcap/internal/watcher"
 )
 
@@ -81,6 +82,17 @@ var serviceStartCmd = &cobra.Command{
 		defer os.Remove(pidPath)
 
 		logger := log.New(os.Stdout, "[madcap] ", log.LstdFlags)
+
+		sockPath, err := config.DaemonSocketPath()
+		if err != nil {
+			return err
+		}
+		ipcServer, err := ipc.NewServer(sockPath)
+		if err != nil {
+			return fmt.Errorf("iniciar socket IPC %s: %w", sockPath, err)
+		}
+		defer ipcServer.Close()
+
 		if servicePprofAddr != "" {
 			go func() {
 				logger.Printf("pprof escutando em http://%s/debug/pprof/", servicePprofAddr)
@@ -93,6 +105,7 @@ var serviceStartCmd = &cobra.Command{
 			Debounce:    watcher.DefaultDebounce,
 			SyncOnStart: serviceSyncOnStart,
 			Logger:      logger,
+			IPC:         ipcServer,
 		})
 		if err != nil {
 			return err

@@ -34,6 +34,18 @@ func (m *mockStorage) TrashCapFolder(ctx context.Context, capID, capFolderID str
 	return true, nil
 }
 
+func (m *mockStorage) FindCapFolders(ctx context.Context, capID string) (*drive.CapFolders, error) {
+	return nil, nil
+}
+
+func (m *mockStorage) ListRemoteCaps(ctx context.Context) ([]drive.RemoteCap, error) {
+	return nil, nil
+}
+
+func (m *mockStorage) ListLiveFiles(ctx context.Context, liveFolderID string) ([]drive.RemoteFile, error) {
+	return nil, nil
+}
+
 func (m *mockStorage) UploadFile(ctx context.Context, capID, liveFolderID, existingFileID, relPath, localPath, blake3Hash string) (string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()

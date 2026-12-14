@@ -27,6 +27,18 @@ func (s *stubStorage) EnsureCapFolders(ctx context.Context, capID string) (drive
 	return drive.CapFolders{}, nil
 }
 
+func (s *stubStorage) FindCapFolders(ctx context.Context, capID string) (*drive.CapFolders, error) {
+	return nil, nil
+}
+
+func (s *stubStorage) ListRemoteCaps(ctx context.Context) ([]drive.RemoteCap, error) {
+	return nil, nil
+}
+
+func (s *stubStorage) ListLiveFiles(ctx context.Context, liveFolderID string) ([]drive.RemoteFile, error) {
+	return nil, nil
+}
+
 func (s *stubStorage) TrashCapFolder(ctx context.Context, capID, capFolderID string) (bool, error) {
 	s.trashCalled = true
 	s.trashedCapID = capID

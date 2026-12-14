@@ -213,6 +213,14 @@ func DaemonLogPath() (string, error) {
 	return filepath.Join(dir, "daemon.log"), nil
 }
 
+func DaemonSocketPath() (string, error) {
+	dir, err := GlobalConfigDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "daemon.sock"), nil
+}
+
 // MetaDir returns <capRoot>/.mc.
 func MetaDir(capRoot string) string {
 	return filepath.Join(capRoot, MetaDirName)

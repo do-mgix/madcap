@@ -19,6 +19,7 @@ import (
 	"madcap/internal/config"
 	"madcap/internal/drive"
 	"madcap/internal/ghost"
+	"madcap/internal/ipc"
 	"madcap/internal/store"
 )
 
@@ -66,6 +67,7 @@ type Options struct {
 	WorkerCount     int
 	SyncOnStart     bool
 	Logger          *log.Logger
+	IPC             *ipc.Server
 }
 
 // Daemon watches all registered Caps with a single deduplicated fsnotify instance.
@@ -287,6 +289,13 @@ func (d *Daemon) ReloadCaps(ctx context.Context, entries []config.CapEntry) erro
 
 	d.logger.Printf("reload concluído: monitorando %d cap(s) em %d diretório(s) físico(s) único(s)",
 		len(newEntries), d.WatchedDirCount())
+	if d.opts.IPC != nil {
+		d.opts.IPC.RecordEvent(ipc.LogEvent{
+			Action:  "reload",
+			Status:  "info",
+			Message: fmt.Sprintf("reload: %d cap(s), %d diretório(s) monitorado(s)", len(newEntries), d.WatchedDirCount()),
+		})
+	}
 	return nil
 }
 
@@ -741,8 +750,17 @@ func (d *Daemon) handleLocalUpsert(ctx context.Context, rt *CapRuntime, absPath,
 		existingID = rec.DriveFileID
 	}
 
+	transferID := ""
+	uploadCtx := ctx
+	if d.opts.IPC != nil {
+		transferID = d.opts.IPC.StartTransfer(rt.Config.ID, relPath, "upload", hashedSize)
+		uploadCtx = drive.WithTransferProgress(ctx, func(done, total int64) {
+			d.opts.IPC.UpdateTransfer(transferID, done, total)
+		})
+	}
+
 	driveFileID, err := d.storage.UploadFile(
-		ctx,
+		uploadCtx,
 		rt.Config.ID,
 		rt.Config.DriveLiveFolderID,
 		existingID,
@@ -751,9 +769,15 @@ func (d *Daemon) handleLocalUpsert(ctx context.Context, rt *CapRuntime, absPath,
 		hash,
 	)
 	if err != nil {
+		if transferID != "" {
+			d.opts.IPC.FinishTransfer(transferID, "error", err.Error())
+		}
 		_, _ = rt.withStore(func(st *store.Store) error { return st.SetPending(relPath, "upload", err.Error()) })
 		d.logger.Printf("[%s] falha no upload de %s: %v", rt.Config.ID, relPath, err)
 		return
+	}
+	if transferID != "" {
+		d.opts.IPC.FinishTransfer(transferID, "ok", fmt.Sprintf("sincronizado (%d bytes)", hashedSize))
 	}
 
 	newRec := store.FileRecord{
@@ -807,6 +831,11 @@ func (d *Daemon) handleLocalRemoval(ctx context.Context, rt *CapRuntime, absPath
 		return
 	}
 
+	transferID := ""
+	if d.opts.IPC != nil {
+		transferID = d.opts.IPC.StartTransfer(rt.Config.ID, relPath, "parallel", rec.Size)
+	}
+
 	if err := d.storage.MoveToParallel(
 		ctx,
 		rec.DriveFileID,
@@ -814,9 +843,15 @@ func (d *Daemon) handleLocalRemoval(ctx context.Context, rt *CapRuntime, absPath
 		relPath,
 		rt.Config.ParallelTTLDays,
 	); err != nil {
+		if transferID != "" {
+			d.opts.IPC.FinishTransfer(transferID, "error", err.Error())
+		}
 		_, _ = rt.withStore(func(st *store.Store) error { return st.SetPending(relPath, "delete", err.Error()) })
 		d.logger.Printf("[%s] falha ao mover %s para parallel/: %v", rt.Config.ID, relPath, err)
 		return
+	}
+	if transferID != "" {
+		d.opts.IPC.FinishTransfer(transferID, "ok", fmt.Sprintf("movido para parallel/ (%dd TTL)", rt.Config.ParallelTTLDays))
 	}
 
 	open, err = rt.withStore(func(st *store.Store) error {
