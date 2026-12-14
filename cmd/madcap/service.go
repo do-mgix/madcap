@@ -1,0 +1,165 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"os"
+	"os/exec"
+	"os/signal"
+	"strconv"
+	"strings"
+	"syscall"
+
+	"github.com/spf13/cobra"
+
+	"madcap/internal/config"
+	"madcap/internal/watcher"
+)
+
+var (
+	serviceDaemon      bool
+	serviceSyncOnStart bool
+)
+
+func init() {
+	serviceStartCmd.Flags().BoolVar(&serviceDaemon, "daemon", false, "Executa o daemon em segundo plano (detached)")
+	serviceStartCmd.Flags().BoolVar(&serviceSyncOnStart, "sync-on-start", true, "Sincroniza arquivos locais pendentes ao iniciar o daemon")
+
+	serviceCmd.AddCommand(serviceStartCmd)
+	serviceCmd.AddCommand(serviceStopCmd)
+	rootCmd.AddCommand(serviceCmd)
+}
+
+var serviceCmd = &cobra.Command{
+	Use:   "service",
+	Short: "Gerencia o daemon global de sincronização do madcap",
+}
+
+var serviceStartCmd = &cobra.Command{
+	Use:   "start",
+	Short: "Inicia o daemon monitorando todos os Caps registrados",
+	RunE: func(cmd *cobra.Command, args []string) error {
+		if serviceDaemon {
+			return spawnBackgroundDaemon()
+		}
+
+		reg, err := config.LoadCapsRegistry()
+		if err != nil {
+			return err
+		}
+		if len(reg.Caps) == 0 {
+			return errors.New("nenhum Cap registrado em ~/.config/madcap/caps.toml (execute 'madcap init <id>' primeiro)")
+		}
+
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+
+		client, err := newDriveClient(ctx)
+		if err != nil {
+			return err
+		}
+
+		if _, err := config.EnsureGlobalConfigDir(); err != nil {
+			return err
+		}
+		pidPath, err := config.DaemonPIDPath()
+		if err != nil {
+			return err
+		}
+		_ = os.WriteFile(pidPath, []byte(strconv.Itoa(os.Getpid())+"\n"), 0o600)
+		defer os.Remove(pidPath)
+
+		logger := log.New(os.Stdout, "[madcap] ", log.LstdFlags)
+		d, err := watcher.NewDaemon(ctx, client, reg.Caps, watcher.Options{
+			Debounce:    watcher.DefaultDebounce,
+			SyncOnStart: serviceSyncOnStart,
+			Logger:      logger,
+		})
+		if err != nil {
+			return err
+		}
+		defer d.Close()
+
+		logger.Printf("daemon iniciado (PID %d)", os.Getpid())
+		if err := d.Run(ctx); err != nil {
+			return err
+		}
+		logger.Printf("daemon encerrado")
+		return nil
+	},
+}
+
+var serviceStopCmd = &cobra.Command{
+	Use:   "stop",
+	Short: "Encerra o daemon em execução (se iniciado em segundo plano)",
+	RunE: func(cmd *cobra.Command, args []string) error {
+		pid, alive := readRunningDaemonPID()
+		if !alive {
+			return errors.New("nenhum daemon madcap em execução")
+		}
+		proc, err := os.FindProcess(pid)
+		if err != nil {
+			return err
+		}
+		if err := proc.Signal(syscall.SIGTERM); err != nil {
+			return fmt.Errorf("enviar SIGTERM ao PID %d: %w", pid, err)
+		}
+		fmt.Printf("Sinal de parada enviado ao daemon (PID %d).\n", pid)
+		return nil
+	},
+}
+
+func spawnBackgroundDaemon() error {
+	if pid, alive := readRunningDaemonPID(); alive {
+		return fmt.Errorf("daemon já está em execução (PID %d)", pid)
+	}
+	if _, err := config.EnsureGlobalConfigDir(); err != nil {
+		return err
+	}
+	logPath, err := config.DaemonLogPath()
+	if err != nil {
+		return err
+	}
+	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return fmt.Errorf("abrir arquivo de log %s: %w", logPath, err)
+	}
+	defer logFile.Close()
+
+	exe, err := os.Executable()
+	if err != nil {
+		return fmt.Errorf("localizar binário madcap: %w", err)
+	}
+	childArgs := []string{"service", "start", fmt.Sprintf("--sync-on-start=%v", serviceSyncOnStart)}
+	child := exec.Command(exe, childArgs...)
+	child.Stdout = logFile
+	child.Stderr = logFile
+	child.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+
+	if err := child.Start(); err != nil {
+		return fmt.Errorf("iniciar daemon em segundo plano: %w", err)
+	}
+	fmt.Printf("Daemon madcap iniciado em segundo plano (PID %d).\nLogs: %s\n", child.Process.Pid, logPath)
+	return nil
+}
+
+func readRunningDaemonPID() (int, bool) {
+	pidPath, err := config.DaemonPIDPath()
+	if err != nil {
+		return 0, false
+	}
+	b, err := os.ReadFile(pidPath)
+	if err != nil {
+		return 0, false
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(b)))
+	if err != nil || pid <= 0 {
+		return 0, false
+	}
+	if err := syscall.Kill(pid, 0); err != nil {
+		return pid, false
+	}
+	return pid, true
+}

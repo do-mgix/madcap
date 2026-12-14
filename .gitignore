@@ -1,0 +1,12 @@
+# Compiled binary
+/madcap
+
+# Local madcap metadata & credentials
+.mc/
+credentials.json
+token.json
+
+# Temporary / editor files
+*.tmp
+*.swp
+*~
