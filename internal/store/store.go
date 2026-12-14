@@ -53,13 +53,16 @@ func Open(dbPath string) (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite %s: %w", dbPath, err)
 	}
-	// Limit to a single open writer connection per process to avoid SQLITE_BUSY under WAL.
+	// Limit to a single open/idle connection per Cap DB to cap memory and avoid SQLITE_BUSY under WAL.
 	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
 
 	pragmas := []string{
 		"PRAGMA journal_mode=WAL;",
 		"PRAGMA busy_timeout=5000;",
 		"PRAGMA synchronous=NORMAL;",
+		"PRAGMA cache_size=-2000;",
+		"PRAGMA temp_store=FILE;",
 	}
 	for _, p := range pragmas {
 		if _, err := db.Exec(p); err != nil {

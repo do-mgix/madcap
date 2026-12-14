@@ -5,9 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/http"
+	_ "net/http/pprof"
 	"os"
 	"os/exec"
 	"os/signal"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"syscall"
@@ -21,11 +24,13 @@ import (
 var (
 	serviceDaemon      bool
 	serviceSyncOnStart bool
+	servicePprofAddr   string
 )
 
 func init() {
 	serviceStartCmd.Flags().BoolVar(&serviceDaemon, "daemon", false, "Executa o daemon em segundo plano (detached)")
 	serviceStartCmd.Flags().BoolVar(&serviceSyncOnStart, "sync-on-start", true, "Sincroniza arquivos locais pendentes ao iniciar o daemon")
+	serviceStartCmd.Flags().StringVar(&servicePprofAddr, "pprof", "", "Endereço para servidor net/http/pprof (ex: localhost:6060)")
 
 	serviceCmd.AddCommand(serviceStartCmd)
 	serviceCmd.AddCommand(serviceStopCmd)
@@ -44,6 +49,10 @@ var serviceStartCmd = &cobra.Command{
 		if serviceDaemon {
 			return spawnBackgroundDaemon()
 		}
+
+		// Cap Go heap memory aggressively for a lightweight resident daemon.
+		debug.SetMemoryLimit(48 << 20)
+		debug.SetGCPercent(20)
 
 		reg, err := config.LoadCapsRegistry()
 		if err != nil {
@@ -72,6 +81,14 @@ var serviceStartCmd = &cobra.Command{
 		defer os.Remove(pidPath)
 
 		logger := log.New(os.Stdout, "[madcap] ", log.LstdFlags)
+		if servicePprofAddr != "" {
+			go func() {
+				logger.Printf("pprof escutando em http://%s/debug/pprof/", servicePprofAddr)
+				if err := http.ListenAndServe(servicePprofAddr, nil); err != nil {
+					logger.Printf("erro no servidor pprof: %v", err)
+				}
+			}()
+		}
 		d, err := watcher.NewDaemon(ctx, client, reg.Caps, watcher.Options{
 			Debounce:    watcher.DefaultDebounce,
 			SyncOnStart: serviceSyncOnStart,
@@ -133,6 +150,9 @@ func spawnBackgroundDaemon() error {
 		return fmt.Errorf("localizar binário madcap: %w", err)
 	}
 	childArgs := []string{"service", "start", fmt.Sprintf("--sync-on-start=%v", serviceSyncOnStart)}
+	if servicePprofAddr != "" {
+		childArgs = append(childArgs, "--pprof", servicePprofAddr)
+	}
 	child := exec.Command(exe, childArgs...)
 	child.Stdout = logFile
 	child.Stderr = logFile

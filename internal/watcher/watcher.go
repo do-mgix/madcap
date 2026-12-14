@@ -8,6 +8,8 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"runtime"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"time"
@@ -178,8 +180,14 @@ func (d *Daemon) Close() error {
 // Suppress temporarily suppresses watcher reactions for an internal operation on absPath.
 func (d *Daemon) Suppress(absPath string, ttl time.Duration) {
 	clean := filepath.Clean(absPath)
+	now := time.Now()
 	d.suppressMu.Lock()
-	d.inMemSuppress[clean] = time.Now().Add(ttl)
+	for k, exp := range d.inMemSuppress {
+		if !now.Before(exp) {
+			delete(d.inMemSuppress, k)
+		}
+	}
+	d.inMemSuppress[clean] = now.Add(ttl)
 	d.suppressMu.Unlock()
 }
 
@@ -231,15 +239,23 @@ func (d *Daemon) Run(ctx context.Context) error {
 
 	// 4. Optional initial scan to sync files created/modified while daemon was offline.
 	if d.opts.SyncOnStart && len(initialFiles) > 0 {
-		go func() {
-			for _, f := range initialFiles {
+		filesToSync := initialFiles
+		initialFiles = nil
+		go func(files []string) {
+			for _, f := range files {
 				select {
 				case <-ctx.Done():
 					return
 				case d.jobs <- f:
 				}
 			}
-		}()
+			runtime.GC()
+			debug.FreeOSMemory()
+		}(filesToSync)
+	} else {
+		initialFiles = nil
+		runtime.GC()
+		debug.FreeOSMemory()
 	}
 
 	// 5. Periodic cleanup ticker for expired parallel/ files.

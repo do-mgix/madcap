@@ -30,6 +30,11 @@ const (
 	propOrigName  = "madcap_orig_name"
 	propExpiresAt = "madcap_expires_at"
 	propDeletedAt = "madcap_deleted_at"
+
+	// Keep Drive resumable upload chunk buffer small (512 KiB, multiple of 256 KiB)
+	// instead of googleapi's 16 MiB default to cap RAM during uploads.
+	uploadChunkSize   = 512 * 1024
+	downloadChunkSize = 32 * 1024
 )
 
 // CapFolders contains the Drive folder IDs created for a Cap.
@@ -189,7 +194,7 @@ func (c *Client) UploadFile(
 		updated, err := c.svc.Files.Update(existingFileID, &gdrive.File{
 			Name:          fileName,
 			AppProperties: props,
-		}).Context(ctx).Media(f).Fields("id").Do()
+		}).Context(ctx).Media(f, googleapi.ChunkSize(uploadChunkSize)).Fields("id").Do()
 		_ = f.Close()
 		if err == nil {
 			return updated.Id, nil
@@ -216,7 +221,7 @@ func (c *Client) UploadFile(
 		updated, err := c.svc.Files.Update(existingInFolder, &gdrive.File{
 			Name:          fileName,
 			AppProperties: props,
-		}).Context(ctx).Media(f).Fields("id").Do()
+		}).Context(ctx).Media(f, googleapi.ChunkSize(uploadChunkSize)).Fields("id").Do()
 		if err != nil {
 			return "", fmt.Errorf("update matched drive file %s: %w", relSlash, err)
 		}
@@ -233,7 +238,7 @@ func (c *Client) UploadFile(
 		Name:          fileName,
 		Parents:       []string{parentID},
 		AppProperties: props,
-	}).Context(ctx).Media(f).Fields("id").Do()
+	}).Context(ctx).Media(f, googleapi.ChunkSize(uploadChunkSize)).Fields("id").Do()
 	if err != nil {
 		return "", fmt.Errorf("create drive file %s: %w", relSlash, err)
 	}
@@ -282,7 +287,8 @@ func (c *Client) DownloadFile(ctx context.Context, fileID, destPath string) erro
 	tmpPath := tmp.Name()
 	cleanup := func() { _ = os.Remove(tmpPath) }
 
-	if _, err := io.Copy(tmp, resp.Body); err != nil {
+	buf := make([]byte, downloadChunkSize)
+	if _, err := io.CopyBuffer(tmp, resp.Body, buf); err != nil {
 		_ = tmp.Close()
 		cleanup()
 		return fmt.Errorf("write downloaded content: %w", err)

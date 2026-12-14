@@ -4,7 +4,7 @@ INSTALL_DIR ?= $(HOME)/.local/bin
 .PHONY: build install test clean
 
 build:
-	go build -o $(BINARY) ./cmd/madcap
+	go build -ldflags="-s -w" -o $(BINARY) ./cmd/madcap
 	install -Dm755 $(BINARY) $(INSTALL_DIR)/$(BINARY)
 	@echo "Instalado em $(INSTALL_DIR)/$(BINARY)"
 
