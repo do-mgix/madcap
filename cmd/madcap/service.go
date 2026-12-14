@@ -99,6 +99,29 @@ var serviceStartCmd = &cobra.Command{
 		}
 		defer d.Close()
 
+		// Recarrega caps.toml dinamicamente ao receber SIGHUP (ex: após `madcap dispach`).
+		sighupCh := make(chan os.Signal, 1)
+		signal.Notify(sighupCh, syscall.SIGHUP)
+		defer signal.Stop(sighupCh)
+		go func() {
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-sighupCh:
+					logger.Printf("SIGHUP recebido: recarregando ~/.config/madcap/caps.toml...")
+					updatedReg, rErr := config.LoadCapsRegistry()
+					if rErr != nil {
+						logger.Printf("erro ao recarregar caps.toml: %v", rErr)
+						continue
+					}
+					if rErr := d.ReloadCaps(ctx, updatedReg.Caps); rErr != nil {
+						logger.Printf("erro ao aplicar recarregamento de caps: %v", rErr)
+					}
+				}
+			}
+		}()
+
 		logger.Printf("daemon iniciado (PID %d)", os.Getpid())
 		if err := d.Run(ctx); err != nil {
 			return err

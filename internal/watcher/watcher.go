@@ -34,6 +34,29 @@ type CapRuntime struct {
 	Config config.CapConfig
 	Ignore *config.IgnoreMatcher
 	Store  *store.Store
+
+	mu     sync.RWMutex
+	closed bool
+}
+
+// Close closes the Cap's SQLite store safely, ensuring no concurrent store access remains.
+func (rt *CapRuntime) Close() error {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	if rt.closed {
+		return nil
+	}
+	rt.closed = true
+	return rt.Store.Close()
+}
+
+func (rt *CapRuntime) withStore(fn func(st *store.Store) error) (bool, error) {
+	rt.mu.RLock()
+	defer rt.mu.RUnlock()
+	if rt.closed {
+		return false, nil
+	}
+	return true, fn(rt.Store)
 }
 
 // Options configures the watcher daemon behavior.
@@ -51,6 +74,7 @@ type Daemon struct {
 	opts    Options
 	logger  *log.Logger
 
+	capsMu     sync.RWMutex
 	caps       map[string]*CapRuntime // keyed by clean absolute cap root path
 	capEntries []config.CapEntry
 
@@ -102,56 +126,175 @@ func NewDaemon(ctx context.Context, storage drive.Storage, entries []config.CapE
 	}
 
 	for _, entry := range entries {
-		absRoot, err := filepath.Abs(entry.Path)
-		if err != nil {
-			logger.Printf("ignorando cap %q (%s): %v", entry.ID, entry.Path, err)
-			continue
-		}
-		absRoot = filepath.Clean(absRoot)
-		if info, err := os.Stat(absRoot); err != nil || !info.IsDir() {
-			logger.Printf("cap %q em %s não encontrado, ignorando", entry.ID, absRoot)
-			continue
-		}
-
-		cfg, err := config.LoadCapConfig(absRoot)
-		if err != nil {
-			logger.Printf("erro ao carregar config do cap %q em %s: %v", entry.ID, absRoot, err)
-			continue
-		}
-		if storage != nil && (cfg.DriveLiveFolderID == "" || cfg.DriveParallelFolderID == "") {
-			folders, err := storage.EnsureCapFolders(ctx, cfg.ID)
-			if err != nil {
-				d.Close()
-				return nil, fmt.Errorf("garantir pastas no Drive para cap %q: %w", cfg.ID, err)
-			}
-			cfg.DriveCapFolderID = folders.CapID
-			cfg.DriveLiveFolderID = folders.LiveID
-			cfg.DriveParallelFolderID = folders.ParallelID
-			_ = config.SaveCapConfig(absRoot, cfg)
-		}
-
-		matcher, err := config.LoadIgnoreFile(absRoot)
+		rt, ok, err := d.initCapRuntime(ctx, entry)
 		if err != nil {
 			d.Close()
-			return nil, fmt.Errorf("carregar .mc/ignore de %s: %w", absRoot, err)
+			return nil, err
 		}
-		st, err := store.Open(config.CapStateDBPath(absRoot))
-		if err != nil {
-			d.Close()
-			return nil, fmt.Errorf("abrir state.db de %s: %w", absRoot, err)
+		if !ok {
+			continue
 		}
-
-		entry.Path = absRoot
-		d.caps[absRoot] = &CapRuntime{
-			Entry:  entry,
-			Config: cfg,
-			Ignore: matcher,
-			Store:  st,
-		}
-		d.capEntries = append(d.capEntries, entry)
+		d.caps[rt.Entry.Path] = rt
+		d.capEntries = append(d.capEntries, rt.Entry)
 	}
 
 	return d, nil
+}
+
+func (d *Daemon) initCapRuntime(ctx context.Context, entry config.CapEntry) (*CapRuntime, bool, error) {
+	absRoot, err := filepath.Abs(entry.Path)
+	if err != nil {
+		d.logger.Printf("ignorando cap %q (%s): %v", entry.ID, entry.Path, err)
+		return nil, false, nil
+	}
+	absRoot = filepath.Clean(absRoot)
+	if info, err := os.Stat(absRoot); err != nil || !info.IsDir() {
+		d.logger.Printf("cap %q em %s não encontrado, ignorando", entry.ID, absRoot)
+		return nil, false, nil
+	}
+
+	cfg, err := config.LoadCapConfig(absRoot)
+	if err != nil {
+		d.logger.Printf("erro ao carregar config do cap %q em %s: %v", entry.ID, absRoot, err)
+		return nil, false, nil
+	}
+	if d.storage != nil && (cfg.DriveLiveFolderID == "" || cfg.DriveParallelFolderID == "") {
+		folders, err := d.storage.EnsureCapFolders(ctx, cfg.ID)
+		if err != nil {
+			return nil, false, fmt.Errorf("garantir pastas no Drive para cap %q: %w", cfg.ID, err)
+		}
+		cfg.DriveCapFolderID = folders.CapID
+		cfg.DriveLiveFolderID = folders.LiveID
+		cfg.DriveParallelFolderID = folders.ParallelID
+		_ = config.SaveCapConfig(absRoot, cfg)
+	}
+
+	matcher, err := config.LoadIgnoreFile(absRoot)
+	if err != nil {
+		return nil, false, fmt.Errorf("carregar .mc/ignore de %s: %w", absRoot, err)
+	}
+	st, err := store.Open(config.CapStateDBPath(absRoot))
+	if err != nil {
+		return nil, false, fmt.Errorf("abrir state.db de %s: %w", absRoot, err)
+	}
+
+	entry.Path = absRoot
+	return &CapRuntime{
+		Entry:  entry,
+		Config: cfg,
+		Ignore: matcher,
+		Store:  st,
+	}, true, nil
+}
+
+// ReloadCaps reconciles watched Caps against an updated caps.toml list without restarting the daemon.
+// Removed Caps have their watches detached, pending timers canceled, and SQLite stores closed cleanly.
+func (d *Daemon) ReloadCaps(ctx context.Context, entries []config.CapEntry) error {
+	desired := make(map[string]config.CapEntry, len(entries))
+	order := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		absRoot, err := filepath.Abs(entry.Path)
+		if err != nil {
+			d.logger.Printf("reload: ignorando cap %q (%s): %v", entry.ID, entry.Path, err)
+			continue
+		}
+		absRoot = filepath.Clean(absRoot)
+		entry.Path = absRoot
+		if _, dup := desired[absRoot]; !dup {
+			order = append(order, absRoot)
+		}
+		desired[absRoot] = entry
+	}
+
+	d.capsMu.RLock()
+	existing := make(map[string]*CapRuntime, len(d.caps))
+	for k, v := range d.caps {
+		existing[k] = v
+	}
+	d.capsMu.RUnlock()
+
+	newCaps := make(map[string]*CapRuntime, len(desired))
+	newEntries := make([]config.CapEntry, 0, len(desired))
+	var added []config.CapEntry
+	var removed []*CapRuntime
+
+	for _, root := range order {
+		entry := desired[root]
+		if cur, ok := existing[root]; ok && cur.Entry.ID == entry.ID {
+			newCaps[root] = cur
+			newEntries = append(newEntries, cur.Entry)
+			continue
+		}
+		rt, ok, err := d.initCapRuntime(ctx, entry)
+		if err != nil {
+			d.logger.Printf("reload: erro inicializando cap %q (%s): %v", entry.ID, root, err)
+			continue
+		}
+		if !ok {
+			continue
+		}
+		newCaps[root] = rt
+		newEntries = append(newEntries, rt.Entry)
+		added = append(added, rt.Entry)
+	}
+
+	for root, cur := range existing {
+		if kept, ok := newCaps[root]; !ok || kept != cur {
+			removed = append(removed, cur)
+		}
+	}
+
+	d.capsMu.Lock()
+	d.caps = newCaps
+	d.capEntries = newEntries
+	d.capsMu.Unlock()
+
+	// Cancel pending debounce timers for paths no longer covered by any active Cap.
+	d.debounceMu.Lock()
+	for p, t := range d.timers {
+		if _, _, ok := d.resolveCapRuntime(p); !ok {
+			t.Stop()
+			delete(d.timers, p)
+		}
+	}
+	d.debounceMu.Unlock()
+
+	// Remove fsnotify watches for directories no longer covered by any remaining Cap.
+	d.watchMu.Lock()
+	for dir := range d.watchedDirs {
+		if _, _, ok := d.resolveCapRuntime(dir); !ok {
+			_ = d.fsWatcher.Remove(dir)
+			delete(d.watchedDirs, dir)
+		}
+	}
+	d.watchMu.Unlock()
+
+	// Close SQLite stores of removed Caps so .mc/ can be deleted cleanly without errors or recreation.
+	for _, rt := range removed {
+		if err := rt.Close(); err != nil {
+			d.logger.Printf("reload: erro ao fechar store do cap %q: %v", rt.Entry.ID, err)
+		} else {
+			d.logger.Printf("reload: cap %q (%s) desvinculado e encerrado", rt.Entry.ID, rt.Entry.Path)
+		}
+	}
+
+	// Register watches for any newly added Caps.
+	for _, entry := range added {
+		if _, err := d.addDirRecursive(entry.Path, false); err != nil {
+			d.logger.Printf("reload: aviso ao registrar watch em %s: %v", entry.Path, err)
+		}
+	}
+
+	d.logger.Printf("reload concluído: monitorando %d cap(s) em %d diretório(s) físico(s) único(s)",
+		len(newEntries), d.WatchedDirCount())
+	return nil
+}
+
+// ActiveCapCount returns the number of currently loaded Caps.
+func (d *Daemon) ActiveCapCount() int {
+	d.capsMu.RLock()
+	defer d.capsMu.RUnlock()
+	return len(d.capEntries)
 }
 
 // Close stops timers, closes the fsnotify watcher, and closes all Cap SQLite stores.
@@ -169,12 +312,22 @@ func (d *Daemon) Close() error {
 			errs = append(errs, err)
 		}
 	}
-	for _, rt := range d.caps {
-		if err := rt.Store.Close(); err != nil {
+	for _, rt := range d.snapshotRuntimes() {
+		if err := rt.Close(); err != nil {
 			errs = append(errs, err)
 		}
 	}
 	return errors.Join(errs...)
+}
+
+func (d *Daemon) snapshotRuntimes() []*CapRuntime {
+	d.capsMu.RLock()
+	defer d.capsMu.RUnlock()
+	list := make([]*CapRuntime, 0, len(d.caps))
+	for _, rt := range d.caps {
+		list = append(list, rt)
+	}
+	return list
 }
 
 // Suppress temporarily suppresses watcher reactions for an internal operation on absPath.
@@ -200,7 +353,11 @@ func (d *Daemon) WatchedDirCount() int {
 
 // Run starts initial cleanup, registers watches for all Caps, and processes events until ctx is canceled.
 func (d *Daemon) Run(ctx context.Context) error {
-	if len(d.capEntries) == 0 {
+	d.capsMu.RLock()
+	initialEntries := append([]config.CapEntry(nil), d.capEntries...)
+	d.capsMu.RUnlock()
+
+	if len(initialEntries) == 0 {
 		return errors.New("nenhum Cap registrado para monitorar (execute 'madcap init <id>' primeiro)")
 	}
 
@@ -209,7 +366,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 
 	// 2. Recursively register watches for every Cap without duplicating physical directories.
 	var initialFiles []string
-	for _, entry := range d.capEntries {
+	for _, entry := range initialEntries {
 		files, err := d.addDirRecursive(entry.Path, d.opts.SyncOnStart)
 		if err != nil {
 			d.logger.Printf("aviso ao registrar watch em %s: %v", entry.Path, err)
@@ -218,7 +375,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 	}
 
 	d.logger.Printf("monitorando %d cap(s) em %d diretório(s) físico(s) único(s)",
-		len(d.capEntries), d.WatchedDirCount())
+		len(initialEntries), d.WatchedDirCount())
 
 	// 3. Start worker goroutines.
 	var wg sync.WaitGroup
@@ -291,7 +448,7 @@ func (d *Daemon) runParallelCleanup(ctx context.Context) {
 		return
 	}
 	now := time.Now().UTC()
-	for _, rt := range d.caps {
+	for _, rt := range d.snapshotRuntimes() {
 		if rt.Config.DriveParallelFolderID == "" {
 			continue
 		}
@@ -307,6 +464,8 @@ func (d *Daemon) runParallelCleanup(ctx context.Context) {
 }
 
 func (d *Daemon) resolveCapRuntime(absPath string) (*CapRuntime, string, bool) {
+	d.capsMu.RLock()
+	defer d.capsMu.RUnlock()
 	entry, relPath, err := config.ResolveCap(absPath, d.capEntries)
 	if err != nil {
 		return nil, "", false
@@ -433,7 +592,12 @@ func (d *Daemon) handleEvent(ev fsnotify.Event) {
 	if ev.Has(fsnotify.Remove) || ev.Has(fsnotify.Rename) {
 		opName = "delete"
 	}
-	_ = rt.Store.SetPending(relPath, opName, "")
+	ok, _ = rt.withStore(func(st *store.Store) error {
+		return st.SetPending(relPath, opName, "")
+	})
+	if !ok {
+		return
+	}
 	d.scheduleDebounce(absPath)
 }
 
@@ -469,7 +633,12 @@ func (d *Daemon) isSuppressed(rt *CapRuntime, absPath, relPath string) bool {
 	}
 	d.suppressMu.Unlock()
 
-	suppressed, err := rt.Store.IsSuppressed(relPath)
+	var suppressed bool
+	_, err := rt.withStore(func(st *store.Store) error {
+		var sErr error
+		suppressed, sErr = st.IsSuppressed(relPath)
+		return sErr
+	})
 	if err == nil && suppressed {
 		return true
 	}
@@ -481,12 +650,17 @@ func (d *Daemon) processPath(ctx context.Context, absPath string) {
 	if !ok || relPath == "." || relPath == "" {
 		return
 	}
+	clearPending := func() {
+		_, _ = rt.withStore(func(st *store.Store) error {
+			return st.ClearPending(relPath)
+		})
+	}
 	if ghost.IsGhostPath(absPath) {
-		_ = rt.Store.ClearPending(relPath)
+		clearPending()
 		return
 	}
 	if d.isSuppressed(rt, absPath, relPath) {
-		_ = rt.Store.ClearPending(relPath)
+		clearPending()
 		return
 	}
 
@@ -501,15 +675,15 @@ func (d *Daemon) processPath(ctx context.Context, absPath string) {
 	}
 
 	if info.IsDir() {
-		_ = rt.Store.ClearPending(relPath)
+		clearPending()
 		return
 	}
 	if !info.Mode().IsRegular() {
-		_ = rt.Store.ClearPending(relPath)
+		clearPending()
 		return
 	}
 	if rt.Ignore.Match(relPath, false) {
-		_ = rt.Store.ClearPending(relPath)
+		clearPending()
 		return
 	}
 
@@ -520,7 +694,15 @@ func (d *Daemon) handleLocalUpsert(ctx context.Context, rt *CapRuntime, absPath,
 	mtime := info.ModTime().UnixNano()
 	size := info.Size()
 
-	rec, err := rt.Store.GetFile(relPath)
+	var rec *store.FileRecord
+	open, err := rt.withStore(func(st *store.Store) error {
+		var gErr error
+		rec, gErr = st.GetFile(relPath)
+		return gErr
+	})
+	if !open {
+		return
+	}
 	if err != nil {
 		d.logger.Printf("[%s] erro lendo state.db para %s: %v", rt.Config.ID, relPath, err)
 		return
@@ -528,7 +710,7 @@ func (d *Daemon) handleLocalUpsert(ctx context.Context, rt *CapRuntime, absPath,
 
 	// Fast path: unchanged size & mtime.
 	if rec != nil && !rec.IsGhost && rec.Size == size && rec.Mtime == mtime {
-		_ = rt.Store.ClearPending(relPath)
+		_, _ = rt.withStore(func(st *store.Store) error { return st.ClearPending(relPath) })
 		return
 	}
 
@@ -538,7 +720,7 @@ func (d *Daemon) handleLocalUpsert(ctx context.Context, rt *CapRuntime, absPath,
 			d.handleLocalRemoval(ctx, rt, absPath, relPath)
 			return
 		}
-		_ = rt.Store.SetPending(relPath, "upload", err.Error())
+		_, _ = rt.withStore(func(st *store.Store) error { return st.SetPending(relPath, "upload", err.Error()) })
 		d.logger.Printf("[%s] erro calculando BLAKE3 de %s: %v", rt.Config.ID, relPath, err)
 		return
 	}
@@ -547,8 +729,10 @@ func (d *Daemon) handleLocalUpsert(ctx context.Context, rt *CapRuntime, absPath,
 	if rec != nil && !rec.IsGhost && rec.Blake3Hash == hash && rec.Size == hashedSize {
 		rec.Mtime = mtime
 		rec.UpdatedAt = time.Now().Unix()
-		_ = rt.Store.UpsertFile(*rec)
-		_ = rt.Store.ClearPending(relPath)
+		_, _ = rt.withStore(func(st *store.Store) error {
+			_ = st.UpsertFile(*rec)
+			return st.ClearPending(relPath)
+		})
 		return
 	}
 
@@ -567,7 +751,7 @@ func (d *Daemon) handleLocalUpsert(ctx context.Context, rt *CapRuntime, absPath,
 		hash,
 	)
 	if err != nil {
-		_ = rt.Store.SetPending(relPath, "upload", err.Error())
+		_, _ = rt.withStore(func(st *store.Store) error { return st.SetPending(relPath, "upload", err.Error()) })
 		d.logger.Printf("[%s] falha no upload de %s: %v", rt.Config.ID, relPath, err)
 		return
 	}
@@ -581,28 +765,45 @@ func (d *Daemon) handleLocalUpsert(ctx context.Context, rt *CapRuntime, absPath,
 		IsGhost:     false,
 		UpdatedAt:   time.Now().Unix(),
 	}
-	if err := rt.Store.UpsertFile(newRec); err != nil {
+	open, err = rt.withStore(func(st *store.Store) error {
+		if uErr := st.UpsertFile(newRec); uErr != nil {
+			return uErr
+		}
+		_ = st.ClearPending(relPath)
+		return nil
+	})
+	if !open {
+		return
+	}
+	if err != nil {
 		d.logger.Printf("[%s] erro salvando estado de %s: %v", rt.Config.ID, relPath, err)
 		return
 	}
-	_ = rt.Store.ClearPending(relPath)
 	d.logger.Printf("[%s] sincronizado: %s (%d bytes, id=%s)", rt.Config.ID, relPath, hashedSize, driveFileID)
 }
 
 func (d *Daemon) handleLocalRemoval(ctx context.Context, rt *CapRuntime, absPath, relPath string) {
 	// If a .mcg ghost stub exists for this file, it was converted to ghost, not deleted.
 	if _, err := os.Stat(ghost.GhostPath(absPath)); err == nil {
-		_ = rt.Store.ClearPending(relPath)
+		_, _ = rt.withStore(func(st *store.Store) error { return st.ClearPending(relPath) })
 		return
 	}
 
-	rec, err := rt.Store.GetFile(relPath)
+	var rec *store.FileRecord
+	open, err := rt.withStore(func(st *store.Store) error {
+		var gErr error
+		rec, gErr = st.GetFile(relPath)
+		return gErr
+	})
+	if !open {
+		return
+	}
 	if err != nil {
 		d.logger.Printf("[%s] erro lendo state.db na remoção de %s: %v", rt.Config.ID, relPath, err)
 		return
 	}
 	if rec == nil || rec.IsGhost {
-		_ = rt.Store.ClearPending(relPath)
+		_, _ = rt.withStore(func(st *store.Store) error { return st.ClearPending(relPath) })
 		return
 	}
 
@@ -613,15 +814,24 @@ func (d *Daemon) handleLocalRemoval(ctx context.Context, rt *CapRuntime, absPath
 		relPath,
 		rt.Config.ParallelTTLDays,
 	); err != nil {
-		_ = rt.Store.SetPending(relPath, "delete", err.Error())
+		_, _ = rt.withStore(func(st *store.Store) error { return st.SetPending(relPath, "delete", err.Error()) })
 		d.logger.Printf("[%s] falha ao mover %s para parallel/: %v", rt.Config.ID, relPath, err)
 		return
 	}
 
-	if err := rt.Store.DeleteFile(relPath); err != nil {
+	open, err = rt.withStore(func(st *store.Store) error {
+		if dErr := st.DeleteFile(relPath); dErr != nil {
+			return dErr
+		}
+		_ = st.ClearPending(relPath)
+		return nil
+	})
+	if !open {
+		return
+	}
+	if err != nil {
 		d.logger.Printf("[%s] erro removendo %s do state.db: %v", rt.Config.ID, relPath, err)
 		return
 	}
-	_ = rt.Store.ClearPending(relPath)
 	d.logger.Printf("[%s] movido para parallel/ (%dd TTL): %s", rt.Config.ID, rt.Config.ParallelTTLDays, relPath)
 }

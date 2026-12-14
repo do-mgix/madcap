@@ -30,6 +30,10 @@ func (m *mockStorage) EnsureCapFolders(ctx context.Context, capID string) (drive
 	}, nil
 }
 
+func (m *mockStorage) TrashCapFolder(ctx context.Context, capID, capFolderID string) (bool, error) {
+	return true, nil
+}
+
 func (m *mockStorage) UploadFile(ctx context.Context, capID, liveFolderID, existingFileID, relPath, localPath, blake3Hash string) (string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -184,6 +188,68 @@ func TestNestedCapsDeduplicatedWatchesAndRouting(t *testing.T) {
 	mock.mu.Unlock()
 	if len(moved) != 1 || moved[0] != "todo.txt" {
 		t.Errorf("expected MoveToParallel for todo.txt, got %v", moved)
+	}
+
+	cancel()
+	<-done
+}
+
+func TestReloadCapsDetachesRemovedCapAndAllowsMetaDirDeletion(t *testing.T) {
+	capDir := t.TempDir()
+	entry := setupTestCap(t, capDir, "tempcap", "")
+
+	mock := &mockStorage{}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	d, err := NewDaemon(ctx, mock, []config.CapEntry{entry}, Options{
+		Debounce:    100 * time.Millisecond,
+		SyncOnStart: false,
+		Logger:      log.New(io.Discard, "", 0),
+	})
+	if err != nil {
+		t.Fatalf("NewDaemon failed: %v", err)
+	}
+	defer d.Close()
+
+	done := make(chan error, 1)
+	go func() {
+		done <- d.Run(ctx)
+	}()
+
+	time.Sleep(150 * time.Millisecond)
+	if got := d.WatchedDirCount(); got != 1 {
+		t.Fatalf("WatchedDirCount() = %d; want 1", got)
+	}
+
+	// Reload with empty cap list (simulating `madcap dispach tempcap` + SIGHUP).
+	if err := d.ReloadCaps(ctx, nil); err != nil {
+		t.Fatalf("ReloadCaps failed: %v", err)
+	}
+	if got := d.ActiveCapCount(); got != 0 {
+		t.Errorf("ActiveCapCount() = %d; want 0", got)
+	}
+	if got := d.WatchedDirCount(); got != 0 {
+		t.Errorf("WatchedDirCount() = %d; want 0", got)
+	}
+
+	// Removing .mc/ and editing files in capDir must NOT recreate .mc/state.db or upload anything.
+	if err := os.RemoveAll(config.MetaDir(capDir)); err != nil {
+		t.Fatalf("RemoveAll(.mc): %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(capDir, "after.txt"), []byte("local only"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(250 * time.Millisecond)
+
+	if _, err := os.Stat(config.MetaDir(capDir)); !os.IsNotExist(err) {
+		t.Errorf("expected .mc/ NOT to be recreated after ReloadCaps, stat err = %v", err)
+	}
+	mock.mu.Lock()
+	uploads := len(mock.uploads)
+	mock.mu.Unlock()
+	if uploads != 0 {
+		t.Errorf("expected 0 uploads after Cap removal, got %d", uploads)
 	}
 
 	cancel()

@@ -90,4 +90,23 @@ func TestSaveAndLoadCapsRegistry(t *testing.T) {
 	if reg.Caps[0].ID != "ubuntu1" || reg.Caps[0].Profile != "dev" {
 		t.Errorf("unexpected cap entry: %+v", reg.Caps[0])
 	}
+
+	// UnregisterCap removes the matching entry atomically and returns ErrCapNotFound if missing.
+	removed, err := UnregisterCap("ubuntu1")
+	if err != nil {
+		t.Fatalf("UnregisterCap failed: %v", err)
+	}
+	if removed.ID != "ubuntu1" {
+		t.Errorf("removed ID = %q; want ubuntu1", removed.ID)
+	}
+	reg, err = LoadCapsRegistry()
+	if err != nil {
+		t.Fatalf("LoadCapsRegistry after unregister failed: %v", err)
+	}
+	if len(reg.Caps) != 0 {
+		t.Errorf("expected 0 caps after UnregisterCap, got %d", len(reg.Caps))
+	}
+	if _, err := UnregisterCap("ubuntu1"); !errors.Is(err, ErrCapNotFound) {
+		t.Errorf("expected ErrCapNotFound for already removed cap, got %v", err)
+	}
 }

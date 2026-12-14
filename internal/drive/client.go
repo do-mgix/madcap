@@ -59,6 +59,7 @@ type ParallelItem struct {
 // Storage defines the Drive operations needed by watcher and CLI commands (enables mocking in tests).
 type Storage interface {
 	EnsureCapFolders(ctx context.Context, capID string) (CapFolders, error)
+	TrashCapFolder(ctx context.Context, capID, capFolderID string) (bool, error)
 	UploadFile(ctx context.Context, capID, liveFolderID, existingFileID, relPath, localPath, blake3Hash string) (string, error)
 	DownloadFile(ctx context.Context, fileID, destPath string) error
 	MoveToParallel(ctx context.Context, fileID, parallelFolderID, relPath string, ttlDays int) error
@@ -100,6 +101,70 @@ func (c *Client) EnsureCapFolders(ctx context.Context, capID string) (CapFolders
 		LiveID:     liveID,
 		ParallelID: parallelID,
 	}, nil
+}
+
+// TrashCapFolder moves madcap/<capID> in Google Drive to Drive's Trash.
+// If capFolderID is empty, it locates madcap/<capID> without creating missing folders.
+// Returns (true, nil) if a remote folder was trashed, or (false, nil) if none existed.
+func (c *Client) TrashCapFolder(ctx context.Context, capID, capFolderID string) (bool, error) {
+	targetID := strings.TrimSpace(capFolderID)
+	if targetID == "" {
+		rootID, err := c.findFolder(ctx, rootFolderName, "root")
+		if err != nil {
+			return false, fmt.Errorf("locate drive root folder %q: %w", rootFolderName, err)
+		}
+		if rootID == "" {
+			return false, nil
+		}
+		foundID, err := c.findFolder(ctx, capID, rootID)
+		if err != nil {
+			return false, fmt.Errorf("locate drive cap folder %q: %w", capID, err)
+		}
+		targetID = foundID
+	}
+	if targetID == "" {
+		return false, nil
+	}
+
+	if _, err := c.svc.Files.Update(targetID, &gdrive.File{
+		Trashed: true,
+	}).Context(ctx).Fields("id, trashed").Do(); err != nil {
+		if isNotFound(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("trash drive cap folder %q (%s): %w", capID, targetID, err)
+	}
+
+	c.mu.Lock()
+	for k, v := range c.folderCache {
+		if v == targetID || strings.HasPrefix(k, targetID+"/") {
+			delete(c.folderCache, k)
+		}
+	}
+	c.mu.Unlock()
+	return true, nil
+}
+
+func (c *Client) findFolder(ctx context.Context, name, parentID string) (string, error) {
+	q := fmt.Sprintf(
+		"mimeType = '%s' and name = '%s' and '%s' in parents and trashed = false",
+		folderMimeType,
+		escapeDriveQuery(name),
+		escapeDriveQuery(parentID),
+	)
+	list, err := c.svc.Files.List().
+		Context(ctx).
+		Q(q).
+		Fields("files(id, name)").
+		PageSize(1).
+		Do()
+	if err != nil {
+		return "", err
+	}
+	if len(list.Files) == 0 {
+		return "", nil
+	}
+	return list.Files[0].Id, nil
 }
 
 func (c *Client) ensureFolder(ctx context.Context, name, parentID string) (string, error) {

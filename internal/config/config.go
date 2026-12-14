@@ -23,6 +23,7 @@ const (
 var (
 	ErrOutsideCap     = errors.New("path is not inside any registered madcap Cap")
 	ErrInvalidProfile = errors.New("invalid profile (must be one of: user, dev, full, custom)")
+	ErrCapNotFound    = errors.New("cap not found in global registry")
 )
 
 // CapConfig represents the per-Cap configuration stored in .mc/config.toml.
@@ -323,6 +324,42 @@ func RegisterCap(entry CapEntry) error {
 		reg.Caps = append(reg.Caps, entry)
 	}
 	return SaveCapsRegistry(reg)
+}
+
+// FindCapByID looks up a registered Cap by its ID in the provided registry slice.
+func FindCapByID(capID string, caps []CapEntry) (CapEntry, bool) {
+	for _, entry := range caps {
+		if entry.ID == capID {
+			return entry, true
+		}
+	}
+	return CapEntry{}, false
+}
+
+// UnregisterCap removes the Cap with the given ID from ~/.config/madcap/caps.toml atomically.
+func UnregisterCap(capID string) (CapEntry, error) {
+	reg, err := LoadCapsRegistry()
+	if err != nil {
+		return CapEntry{}, err
+	}
+
+	idx := -1
+	for i, existing := range reg.Caps {
+		if existing.ID == capID {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return CapEntry{}, fmt.Errorf("%w: %q", ErrCapNotFound, capID)
+	}
+
+	removed := reg.Caps[idx]
+	reg.Caps = append(reg.Caps[:idx], reg.Caps[idx+1:]...)
+	if err := SaveCapsRegistry(reg); err != nil {
+		return CapEntry{}, err
+	}
+	return removed, nil
 }
 
 // ResolveCap finds the closest (deepest nested) Cap that contains targetPath.
